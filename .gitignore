@@ -1,0 +1,21 @@
+# ビルド中間物・成果物（Releases へ添付するため Git 履歴からは除外）
+build/
+build_tmp/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.o
+*.d
+*.elf
+*.cia
+*.cci
+*.3dsx
+*.bnr
+*.icn
+*.smdh
+
+# 作業用プレビュー画像・OS一時ファイル
+assets/guide/preview_lily.png
+.DS_Store
+Thumbs.db

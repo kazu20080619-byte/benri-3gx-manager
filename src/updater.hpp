@@ -35,6 +35,7 @@ namespace benri_mgr
         std::vector<ManifestFile> files;
 
         const ManifestFile *FindDefault3gx() const;
+        const ManifestFile *FindAnalyzer3gx() const;
         const ManifestFile *FindDedicated3gx(const std::string &tidStr) const;
         const ManifestFile *FindSelfCia() const;
     };
@@ -61,6 +62,28 @@ namespace benri_mgr
     // すでに SD にあるファイルと SHA-256 が完全一致しているか
     bool IsUpToDateOnSd(const ManifestFile &mf);
 
-    // マネージャー本体 CIA の自己更新（AM_StartCiaInstall -> AM_FinishCiaInstall）
+    constexpr u64 kSelfTitleId = 0x000400000F8B3000ULL;
+    constexpr const char *kOfficialGithubReleaseUrl =
+        "https://github.com/kazu20080619-byte/benri-3gx-manager/releases/latest/download";
+
+    struct CiaFileInfo
+    {
+        std::string path;
+        std::string fileName;
+        u64 size = 0;
+        u64 titleId = 0;
+        std::string tidStr;
+        u16 titleVer = 0;
+        bool valid = false;
+        bool isSelf = false;
+    };
+
+    // SD 上の CIA ファイルのヘッダ・TMD Title ID・バージョンを検証読み取り
+    bool InspectCiaFile(const std::string &ciaPath, CiaFileInfo &out, std::string &errOut);
+
+    // SD 内の一般的なダウンロード先フォルダから .cia ファイルを列挙（本体更新用を先頭）
+    std::vector<CiaFileInfo> ScanLocalCiaFiles();
+
+    // CIA のインストール／上書き更新（ヘッダ検証＋空き容量チェック＋AM_StartCiaInstall -> AM_FinishCiaInstall）
     bool InstallSelfCia(const std::string &ciaPath, const ProgressCb &cb, std::string &errOut);
 }

@@ -9,10 +9,18 @@ namespace benri_mgr
     enum class TitleOptMode
     {
         Dedicated,                 // 専用軽量版を配置（他作があれば安全退避）
-        InstallUniversalDedicated, // 未登録タイトル向け: 汎用3GXを個別配置（個別管理モードでも動作）
-        UseDefault,                // 統合版 (default.3gx) を使う
+        InstallAnalyzerDedicated,  // 解析特化 3GX（軽量約0.8MB）を個別配置
+        InstallUniversalDedicated, // 未登録タイトル向け: 汎用AR 3GX（635本DB）を個別配置
+        UseDefault,                // 共通 (default.3gx) を使う
         Disable,                   // 専用/個別を外す（個別管理モードなら完全無効）
         RestoreOther,              // 退避した元の他作 .3gx を戻す
+    };
+
+    enum class Default3gxMode
+    {
+        Off,       // 個別管理モード（default.3gx を安全退避）
+        Analyzer,  // 解析特化 3GX（軽量約0.8MB・妖怪ウォッチ以外におすすめ）
+        Universal, // 統合・汎用 AR 3GX（全12本＋635本内蔵チート）
     };
 
     struct LiveUiSettings
@@ -41,7 +49,8 @@ namespace benri_mgr
     bool HasLastBackup(std::string &labelOut);
     bool RestoreLastBackup(std::string &summaryOut, std::string &errOut);
 
-    // 統合版 (default.3gx) のオン/オフ（個別管理モード切替）
+    // 共通 default.3gx のモード切替（解析特化 / 汎用AR統合 / 個別管理OFF）
+    bool SetGlobalDefault3gxMode(Default3gxMode mode, const Manifest &pack, std::string &summaryOut, std::string &errOut);
     bool ToggleGlobalDefault3gx(bool enable, const Manifest &pack, std::string &summaryOut, std::string &errOut);
 
     // タイトル単体の最適化適用
@@ -52,7 +61,7 @@ namespace benri_mgr
                          const std::vector<TitleEntry> &titles,
                          const Manifest &pack,
                          bool preferDedicated,
-                         bool keepDefault3gx,
+                         Default3gxMode defaultMode,
                          std::string &summaryOut,
                          std::string &errOut);
 

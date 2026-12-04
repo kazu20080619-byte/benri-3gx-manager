@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 COMMON = ROOT / "共通"
 DIST = ROOT / "出来上がり"
+APP_VERSION = "1.6.2"
 
 
 def safe_rmtree(path: Path):
@@ -116,7 +117,7 @@ def generate_pack(out_dir: Path, include_titles: bool = True, include_cia: bool 
             "label": label,
         })
 
-    # 1. 統合版 3GX (default.3gx)
+    # 1. 統合版 3GX (default.3gx / 汎用AR 635本入り)
     default_3gx = DIST / "汎用全部.3gx"
     if not default_3gx.exists():
         raise SystemExit(f"統合版 3GX が見つかりません: {default_3gx}")
@@ -124,8 +125,18 @@ def generate_pack(out_dir: Path, include_titles: bool = True, include_cia: bool 
         default_3gx, "default", "*",
         "/luma/plugins/default.3gx",
         "files/default.3gx",
-        "統合版3GX（全12本＋汎用AR）",
+        "統合版3GX（全12本＋汎用AR 635本）",
     )
+
+    # 1b. 解析特化 3GX（妖怪ウォッチ以外のゲーム向け軽量版・約 0.8 MB）
+    analyzer_3gx = DIST / "解析特化.3gx"
+    if analyzer_3gx.exists():
+        register_copy(
+            analyzer_3gx, "analyzer", "*",
+            "/luma/plugins/default.3gx",
+            "files/kaiseki.3gx",
+            "解析特化3GX（軽量・探索/ポインタ/HUD/コード解析）",
+        )
 
     # 2. タイトル専用軽量 3GX（全部入り時）
     if include_titles:
@@ -147,13 +158,15 @@ def generate_pack(out_dir: Path, include_titles: bool = True, include_cia: bool 
                 )
 
     # 3. 共通の必須データ (フォント・辞書・読み)
-    font_p = COMMON / "フォント" / "font.bcfnt"
+    # 共通\フォント\font.bcfnt (7419字) は変更せず、完全上位互換の font_mgr.bcfnt (7587字: -/―/　/↔/−収録) を優先配布
+    mgr_font_p = HERE / "assets" / "font_mgr.bcfnt"
+    font_p = mgr_font_p if mgr_font_p.exists() else (COMMON / "フォント" / "font.bcfnt")
     if font_p.exists():
         register_copy(
             font_p, "common", "*",
             "/luma/plugins/benri/font.bcfnt",
             "files/benri/font.bcfnt",
-            "日本語フォント（BIZ UDゴシック）",
+            "日本語フォント（BIZ UDゴシック・完全版）",
         )
     ofl_p = COMMON / "フォント" / "BIZ UDゴシック OFL.txt"
     if ofl_p.exists():
@@ -246,7 +259,7 @@ def generate_pack(out_dir: Path, include_titles: bool = True, include_cia: bool 
         f"version={version}",
         f"built={built}",
         f"mode={'full' if include_titles else 'lite'}",
-        f"app_version=1.5.2",
+        f"app_version={APP_VERSION}",
     ]
     if repo_url:
         lines.append(f"repo={repo_url}")
@@ -268,7 +281,7 @@ def generate_pack(out_dir: Path, include_titles: bool = True, include_cia: bool 
         "version": version,
         "built": built,
         "mode": "full" if include_titles else "lite",
-        "app_version": "1.5.2",
+        "app_version": APP_VERSION,
         "files": entries,
     }
     (out_dir / "manifest.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -276,6 +289,37 @@ def generate_pack(out_dir: Path, include_titles: bool = True, include_cia: bool 
     unique_bytes = sum(sz for sz, _ in copied_rel.values())
     print(f"パック生成完了: {out_dir} ({len(entries)} 項目・実体 {len(copied_rel)} ファイル・{unique_bytes / (1024 * 1024):.2f} MB)")
     return meta
+
+
+def generate_github_release_manifest(out_path: Path, version: str | None = None) -> Path:
+    """GitHub Releases 直下（フラット配置）の manifest.txt を生成する。
+
+    導入済み v1.5.2 CIA / v1.6.x CIA の自己更新、および 解析特化.3gx v1.1.0 のオンライン更新の両方に互換。
+    """
+    now = datetime.datetime.now()
+    ver = version or now.strftime("%Y.%m.%d.%H%M")
+    built = now.strftime("%Y-%m-%d %H:%M:%S")
+    rows = [
+        "# benri3gx-manifest v1",
+        f"version={ver}",
+        f"built={built}",
+        "mode=lite",
+        f"app_version={APP_VERSION}",
+        "# kind\ttarget\tsd_path\trel_path\tsize\tsha256\tlabel",
+    ]
+    assets = [
+        (DIST / "解析特化.3gx", "analyzer", "*", "/luma/plugins/default.3gx", "kaiseki.3gx", "解析特化3GX（軽量・探索/ポインタ/HUD/更新確認）"),
+        (HERE / "assets" / "font_mgr.bcfnt", "common", "*", "/luma/plugins/benri/font.bcfnt", "font.bcfnt", "日本語フォント（BIZ UDゴシック・完全版7587文字）"),
+        (DIST / "べんり3GXマネージャー.cia", "selfcia", "000400000F8B3000", "/luma/plugins/benri_mgr/self_update.cia", "benri_manager.cia", f"マネージャー本体更新（CIA v{APP_VERSION}）"),
+    ]
+    for fp, kind, target, sd_path, rel_name, label in assets:
+        if not fp.exists():
+            continue
+        rows.append(f"file\t{kind}\t{target}\t{sd_path}\t{rel_name}\t{fp.stat().st_size}\t{sha256_file(fp)}\t{label}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    print(f"GitHub Release 用 manifest 生成完了: {out_path} ({len(rows) - 6} 項目)")
+    return out_path
 
 
 def main():
@@ -290,7 +334,11 @@ def main():
     ap.add_argument("--version", help="版番号文字列（省略時は日時）")
     ap.add_argument("--repo", default="", help="公開先ベースURL（任意）")
     ap.add_argument("--url-map", help="Google Drive 等のファイル別URL/ID対応JSON（任意）")
+    ap.add_argument("--github-manifest", help="GitHub Releases 直下用のフラット manifest.txt を指定パスへ出力")
     a = ap.parse_args()
+    if a.github_manifest:
+        generate_github_release_manifest(Path(a.github_manifest), version=a.version)
+        return
     umap = json.loads(Path(a.url_map).read_text(encoding="utf-8")) if a.url_map else None
     generate_pack(Path(a.out), include_titles=not a.lite, include_cia=a.include_cia,
                   version=a.version, repo_url=a.repo, url_map=umap)

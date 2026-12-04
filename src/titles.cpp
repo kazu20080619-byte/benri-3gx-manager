@@ -268,6 +268,24 @@ namespace benri_mgr
             closedir(d);
         }
 
+        PluginFlavor Detect3gxFlavor(const std::string &path)
+        {
+            FILE *f = std::fopen(path.c_str(), "rb");
+            if (!f)
+                return PluginFlavor::Unknown;
+            std::string buf(2048, '\0');
+            size_t n = std::fread(buf.data(), 1, buf.size(), f);
+            std::fclose(f);
+            buf.resize(n);
+            if (buf.find("benri analyzer plugin") != std::string::npos)
+                return PluginFlavor::Analyzer;
+            if (buf.find("benri default plugin") != std::string::npos)
+                return PluginFlavor::Universal;
+            if (buf.find("benri") != std::string::npos)
+                return PluginFlavor::Dedicated;
+            return PluginFlavor::Custom;
+        }
+
         void PopulatePluginAndMenuState(TitleEntry &e, bool default3gxExists)
         {
             u64 sz = 0;
@@ -280,6 +298,7 @@ namespace benri_mgr
             {
                 e.state = PluginState::DedicatedBenri;
                 e.dedicatedBytes = bSz;
+                e.dedicatedFlavor = Detect3gxFlavor(benriPath);
             }
             else
             {
@@ -368,6 +387,8 @@ namespace benri_mgr
             outStatus.sdFreeBytes = (u64)res.freeClusters * (u64)res.clusterSize;
 
         outStatus.default3gxExists = FileInfo("/luma/plugins/default.3gx", outStatus.default3gxBytes);
+        if (outStatus.default3gxExists)
+            outStatus.default3gxFlavor = Detect3gxFlavor("/luma/plugins/default.3gx");
         u64 dummySz = 0;
         outStatus.default3gxDisabledCopy = FileInfo("/luma/plugins/benri_mgr/disabled_default.3gx", dummySz);
         outStatus.fontInstalled = FileInfo("/luma/plugins/benri/font.bcfnt", dummySz);

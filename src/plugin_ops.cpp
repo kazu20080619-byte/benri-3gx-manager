@@ -295,7 +295,7 @@ namespace benri_mgr
             return false;
         std::string rel = sdPath.substr(prefix.size());
         static const char *kProtected[] = {
-            "savebackup", "asobi_", "found_", "memo_", "log.txt", "search",
+            "savebackup", "asobi_", "found_", "memo_", "log.txt", "search", "kaiseki",
             "clear_backup_", "dev_", "shinuchi_dev.", "shinuchi_crash.", "chaos_", "theme.txt",
             "start_", "ban.txt", "waku_",
         };
@@ -391,45 +391,12 @@ namespace benri_mgr
         return failed == 0;
     }
 
-    bool ToggleGlobalDefault3gx(bool enable, const Manifest &pack, std::string &summaryOut, std::string &errOut)
+    bool SetGlobalDefault3gxMode(Default3gxMode mode, const Manifest &pack, std::string &summaryOut, std::string &errOut)
     {
         BackupTx tx;
-        tx.Begin(enable ? "統合版 default.3gx を有効化" : "個別管理モードへ切替（default.3gx 退避）");
-        if (enable)
+        if (mode == Default3gxMode::Off)
         {
-            if (FileExists(kDisabledDef))
-            {
-                tx.RecordBeforeTouch(kDefault3gx);
-                tx.RecordBeforeTouch(kDisabledDef);
-                if (!CopyFileRaw(kDisabledDef, kDefault3gx))
-                {
-                    errOut = "退避中の default.3gx を戻せませんでした";
-                    return false;
-                }
-                std::remove(kDisabledDef);
-                tx.CommitManifest();
-                summaryOut = "退避していた統合版 default.3gx を有効に戻しました。";
-                AppendLog("default.3gx 有効化（退避から復元）");
-                return true;
-            }
-            const ManifestFile *df = pack.FindDefault3gx();
-            if (!df)
-            {
-                errOut = "パック内に統合版 default.3gx がありません";
-                return false;
-            }
-            if (!AtomicInstallEntry(pack, *df, tx, "統合版 default.3gx 導入", 1, 1, errOut))
-            {
-                tx.CommitManifest();
-                return false;
-            }
-            tx.CommitManifest();
-            summaryOut = "統合版 default.3gx を導入しました。全ゲームで汎用機能が有効になります。";
-            AppendLog("default.3gx 導入完了");
-            return true;
-        }
-        else
-        {
+            tx.Begin("個別管理モードへ切替（default.3gx 退避）");
             if (!FileExists(kDefault3gx))
             {
                 summaryOut = "すでに個別管理モード（default.3gx なし）です。";
@@ -444,10 +411,63 @@ namespace benri_mgr
             }
             std::remove(kDefault3gx);
             tx.CommitManifest();
-            summaryOut = "個別管理モードに切り替えました。\ndefault.3gx は安全に退避され、専用配置したゲームだけで動きます。";
+            summaryOut = "個別管理モードに切り替えました。\ndefault.3gx は安全に退避され、個別配置したソフトだけで動きます。";
             AppendLog("個別管理モードへ切替（default.3gx 退避）");
             return true;
         }
+
+        const bool wantAnalyzer = (mode == Default3gxMode::Analyzer);
+        const ManifestFile *srcMf = wantAnalyzer ? pack.FindAnalyzer3gx() : pack.FindDefault3gx();
+        if (!srcMf && wantAnalyzer)
+            srcMf = pack.FindDefault3gx();
+        if (!srcMf)
+        {
+            errOut = wantAnalyzer ? "パック内に解析特化 3GX がありません" : "パック内に汎用 AR 統合版 3GX がありません";
+            return false;
+        }
+
+        tx.Begin(wantAnalyzer ? "共通 default.3gx を解析特化へ切替" : "共通 default.3gx を汎用AR統合版へ切替");
+        std::vector<const ManifestFile *> queue;
+        queue.push_back(srcMf);
+        for (const auto &f : pack.files)
+        {
+            if (f.kind == "common" && !IsUpToDateOnSd(f))
+                queue.push_back(&f);
+        }
+        for (size_t i = 0; i < queue.size(); ++i)
+        {
+            if (!AtomicInstallEntry(pack, *queue[i], tx,
+                                    wantAnalyzer ? "解析特化 default.3gx 導入" : "汎用AR default.3gx 導入",
+                                    (int)i + 1, (int)queue.size(), errOut))
+            {
+                tx.CommitManifest();
+                std::string rs, re;
+                RestoreLastBackup(rs, re);
+                return false;
+            }
+        }
+        if (FileExists(kDisabledDef))
+        {
+            tx.RecordBeforeTouch(kDisabledDef);
+            std::remove(kDisabledDef);
+        }
+        tx.CommitManifest();
+        if (wantAnalyzer)
+        {
+            summaryOut = "共通 default.3gx を『解析特化 3GX（軽量 約0.8MB）』に切り替えました。\n妖怪ウォッチ以外のソフトで高速サーチ・ポインタ追跡・HUD監視が軽快に動きます。";
+            AppendLog("default.3gx -> 解析特化3GX 切替完了");
+        }
+        else
+        {
+            summaryOut = "共通 default.3gx を『汎用AR統合版（635本内蔵チート）』に切り替えました。\n未登録ソフトでも既成 AR チート・便利パッドが使えます。";
+            AppendLog("default.3gx -> 汎用AR統合版 切替完了");
+        }
+        return true;
+    }
+
+    bool ToggleGlobalDefault3gx(bool enable, const Manifest &pack, std::string &summaryOut, std::string &errOut)
+    {
+        return SetGlobalDefault3gxMode(enable ? Default3gxMode::Analyzer : Default3gxMode::Off, pack, summaryOut, errOut);
     }
 
     bool ApplyTitleOptimization(const TitleEntry &t, TitleOptMode mode, const Manifest &pack, std::string &summaryOut, std::string &errOut)
@@ -492,6 +512,46 @@ namespace benri_mgr
                           stashed ? "\n元の他作3GXは安全に退避しました。" : "");
             summaryOut = sb;
             AppendLog("専用最適化: " + t.tidStr + " (" + t.name + ")");
+            return true;
+        }
+        else if (mode == TitleOptMode::InstallAnalyzerDedicated)
+        {
+            const ManifestFile *an = pack.FindAnalyzer3gx();
+            if (!an)
+            {
+                errOut = "パック内に解析特化 3GX が含まれていません";
+                return false;
+            }
+            int stashed = StashOther3gxInTitle(t.tidStr, tx);
+            ManifestFile targetCopy = *an;
+            targetCopy.sdPath = benriPath;
+            targetCopy.label = "解析特化3GX個別配置（" + t.name + "）";
+
+            std::vector<ManifestFile> queue;
+            queue.push_back(targetCopy);
+            for (const auto &f : pack.files)
+            {
+                if (f.kind == "common" && !IsUpToDateOnSd(f))
+                    queue.push_back(f);
+            }
+            for (size_t i = 0; i < queue.size(); ++i)
+            {
+                if (!AtomicInstallEntry(pack, queue[i], tx, t.name + " 解析特化3GX配置", (int)i + 1, (int)queue.size(), errOut))
+                {
+                    tx.CommitManifest();
+                    std::string dummyS, dummyE;
+                    RestoreLastBackup(dummyS, dummyE);
+                    return false;
+                }
+            }
+            tx.CommitManifest();
+            char sb[260];
+            std::snprintf(sb, sizeof(sb),
+                          "%s に解析特化 3GX を個別配置しました（%u KB）。\nメモリ探索・ポインタ追跡・HUD監視・逆アセンブルが軽快に動きます。%s",
+                          t.name.c_str(), (unsigned)(an->size / 1024),
+                          stashed ? "\n元の他作3GXは安全に退避しました。" : "");
+            summaryOut = sb;
+            AppendLog("解析特化個別配置: " + t.tidStr + " (" + t.name + ")");
             return true;
         }
         else if (mode == TitleOptMode::InstallUniversalDedicated)
@@ -628,7 +688,7 @@ namespace benri_mgr
                          const std::vector<TitleEntry> &titles,
                          const Manifest &pack,
                          bool preferDedicated,
-                         bool keepDefault3gx,
+                         Default3gxMode defaultMode,
                          std::string &summaryOut,
                          std::string &errOut)
     {
@@ -655,10 +715,14 @@ namespace benri_mgr
                 queue.push_back(&f);
         }
 
-        // 2. 統合版 default.3gx
+        // 2. 共通 default.3gx（妖怪ウォッチ以外のソフト向け: 既定は軽量な解析特化3GX）
+        const bool keepDefault3gx = (defaultMode != Default3gxMode::Off);
         if (keepDefault3gx)
         {
-            if (const ManifestFile *df = pack.FindDefault3gx())
+            const ManifestFile *df = (defaultMode == Default3gxMode::Analyzer && pack.FindAnalyzer3gx())
+                                         ? pack.FindAnalyzer3gx()
+                                         : pack.FindDefault3gx();
+            if (df)
             {
                 if (ui::RenderProgressCount("導入ファイルを照合中", df->label, df->sdPath, ++checkedIdx, totalCheck, "件", true))
                 {
@@ -801,17 +865,21 @@ namespace benri_mgr
             if (f.kind == "common")
                 consider(f);
 
-        // 2. default.3gx（現在使っているか、個別退避でないなら更新）
+        // 2. default.3gx（現在使っている種別＝解析特化 / 汎用AR を維持したまま新版へ追従）
         if (st.default3gxExists || !st.default3gxDisabledCopy)
         {
-            if (const ManifestFile *df = pack.FindDefault3gx())
+            const bool useAnalyzer = (st.default3gxFlavor == PluginFlavor::Analyzer) ||
+                                     (!st.default3gxExists && pack.FindAnalyzer3gx() != nullptr);
+            const ManifestFile *df = (useAnalyzer && pack.FindAnalyzer3gx()) ? pack.FindAnalyzer3gx() : pack.FindDefault3gx();
+            if (df)
                 consider(*df);
         }
 
-        // 3. 専用版・未登録タイトルの個別汎用版（既に個別配置中 or 導入済み専用タイトル）
+        // 3. 専用版・個別配置の解析特化/汎用AR版（既に個別配置中 or 導入済み専用タイトル）
         std::set<std::string> installedTids;
         std::vector<ManifestFile> extraCopies;
         const ManifestFile *defMf = pack.FindDefault3gx();
+        const ManifestFile *anMf = pack.FindAnalyzer3gx();
         for (const auto &t : titles)
         {
             if (t.installed)
@@ -819,7 +887,14 @@ namespace benri_mgr
             bool needDed = (t.state == PluginState::DedicatedBenri) || (includeDedicatedForInstalled && t.installed && t.knownSupported);
             if (needDed)
             {
-                if (const ManifestFile *ded = pack.FindDedicated3gx(t.tidStr))
+                if (t.state == PluginState::DedicatedBenri && t.dedicatedFlavor == PluginFlavor::Analyzer && anMf)
+                {
+                    ManifestFile mf = *anMf;
+                    mf.sdPath = "/luma/plugins/" + t.tidStr + "/benri.3gx";
+                    mf.label = "解析特化3GX個別更新（" + t.name + "）";
+                    extraCopies.push_back(std::move(mf));
+                }
+                else if (const ManifestFile *ded = pack.FindDedicated3gx(t.tidStr))
                 {
                     consider(*ded);
                 }
@@ -828,7 +903,7 @@ namespace benri_mgr
                     // 未登録タイトルに個別配置されている汎用 benri.3gx も新版へ追従
                     ManifestFile mf = *defMf;
                     mf.sdPath = "/luma/plugins/" + t.tidStr + "/benri.3gx";
-                    mf.label = "汎用3GX個別更新（" + t.name + "）";
+                    mf.label = "汎用AR3GX個別更新（" + t.name + "）";
                     extraCopies.push_back(std::move(mf));
                 }
             }
@@ -996,6 +1071,20 @@ namespace benri_mgr
             if (t.state == PluginState::DedicatedBenri)
                 dedicatedTids.insert(t.tidStr);
 
+        // 現在の default.3gx が解析特化か汎用ARかを判定して対応側のみ照合
+        bool defIsAnalyzer = false;
+        if (FileExists(kDefault3gx))
+        {
+            if (FILE *fp = std::fopen(kDefault3gx, "rb"))
+            {
+                std::string hdr(2048, '\0');
+                size_t nr = std::fread(hdr.data(), 1, hdr.size(), fp);
+                std::fclose(fp);
+                hdr.resize(nr);
+                defIsAnalyzer = (hdr.find("benri analyzer plugin") != std::string::npos);
+            }
+        }
+
         std::vector<std::string> issues;
         for (size_t i = 0; i < pack.files.size(); ++i)
         {
@@ -1004,8 +1093,18 @@ namespace benri_mgr
                 continue;
             if (mf.kind == "title3gx" && !dedicatedTids.count(mf.target))
                 continue;
-            if (mf.kind == "default" && !FileExists(kDefault3gx) && FileExists(kDisabledDef))
-                continue;
+            if (mf.kind == "default")
+            {
+                if (!FileExists(kDefault3gx) && FileExists(kDisabledDef))
+                    continue;
+                if (defIsAnalyzer)
+                    continue;
+            }
+            if (mf.kind == "analyzer")
+            {
+                if (!FileExists(kDefault3gx) || !defIsAnalyzer)
+                    continue;
+            }
             if (ui::RenderProgressCount("整合性診断（SHA-256）", mf.label, mf.sdPath, i + 1, pack.files.size(), "件", true))
             {
                 issues.push_back("途中で中止しました");

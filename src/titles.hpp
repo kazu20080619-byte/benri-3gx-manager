@@ -6,9 +6,18 @@
 
 namespace benri_mgr
 {
+    enum class PluginFlavor
+    {
+        Unknown,
+        Dedicated, // タイトル専用軽量版
+        Analyzer,  // 解析特化 3GX (軽量)
+        Universal, // 統合・汎用 AR 3GX
+        Custom,    // 他作・カスタム
+    };
+
     enum class PluginState
     {
-        DedicatedBenri, // /luma/plugins/<TID>/benri.3gx が配置されている（専用版 or 個別汎用版）
+        DedicatedBenri, // /luma/plugins/<TID>/benri.3gx が配置されている（専用版 / 解析特化 / 個別汎用版）
         OtherPlugin,    // /luma/plugins/<TID>/ に他作/カスタム .3gx がある
         UsingDefault,   // 個別なし・default.3gx が有効
         Disabled,       // 個別なし・default.3gx も無効（完全オフ）
@@ -34,6 +43,7 @@ namespace benri_mgr
         u16 patchVer = 0;
 
         PluginState state = PluginState::Disabled;
+        PluginFlavor dedicatedFlavor = PluginFlavor::Unknown;
         std::string otherPluginName;      // 現在配置中の他作/カスタム .3gx ファイル名
         std::string stashedOtherName;     // 退避中の他作 .3gx ファイル名
         bool hasDedicatedInPack = false;  // パックに専用軽量版があるか
@@ -51,6 +61,7 @@ namespace benri_mgr
         u64 sdFreeBytes = 0;
         bool default3gxExists = false;
         u64 default3gxBytes = 0;
+        PluginFlavor default3gxFlavor = PluginFlavor::Unknown;
         bool default3gxDisabledCopy = false; // 個別管理モードで退避中
         bool fontInstalled = false;
         std::string installedPackVer;

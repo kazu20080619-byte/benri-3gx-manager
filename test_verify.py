@@ -124,13 +124,14 @@ def verify_pack(pack_dir: Path, expect_full: bool):
     valid_tids.add("000400000F8B3000")
 
     protected_prefixes = (
-        "savebackup", "asobi_", "found_", "memo_", "log.txt", "search",
+        "savebackup", "asobi_", "found_", "memo_", "log.txt", "search", "kaiseki",
         "clear_backup_", "dev_", "shinuchi_dev.", "shinuchi_crash.", "chaos_", "theme.txt", "start_", "ban.txt", "waku_",
     )
 
     count = 0
     ded_count = 0
     has_default = False
+    has_analyzer = False
     for line in mf.read_text(encoding="utf-8").splitlines():
         if not line.startswith("file\t"):
             continue
@@ -148,13 +149,16 @@ def verify_pack(pack_dir: Path, expect_full: bool):
         assert sha256_file(fp) == sha_s, f"SHA-256 不一致: {rel_path}"
         if kind == "default":
             has_default = True
+        elif kind == "analyzer":
+            has_analyzer = True
         elif kind == "title3gx":
             ded_count += 1
 
     assert has_default, "default.3gx がパックにありません"
+    assert has_analyzer, "解析特化.3gx (analyzer) がパックにありません"
     if expect_full:
         assert ded_count >= 12, f"全部入りなのに専用版が不足: {ded_count}"
-    print(f"[OK] パック検証合格: {pack_dir} ({count} 項目・専用3GX {ded_count} 項目・全件 SHA-256 一致)")
+    print(f"[OK] パック検証合格: {pack_dir} ({count} 項目・専用3GX {ded_count} 項目・解析特化同梱・全件 SHA-256 一致)")
 
 
 def verify_3gx_header_detection():
@@ -163,12 +167,16 @@ def verify_3gx_header_detection():
         ("真打.3gx", [0x0004000000155100]),
         ("月兎組.3gx", [0x000400000016C600, 0x000400000016C700, 0x00040000001CEB00, 0x00040000001CEF00]),
         ("汎用全部.3gx", []),
+        ("解析特化.3gx", []),
     ]
     for fn, expected in cases:
         p = DIST / fn
         assert p.exists(), f"検証用3GX欠損: {p}"
-        hdr = p.read_bytes()[:1024]
+        hdr = p.read_bytes()[:4096]
         assert hdr[:4] == b"3GX$", f"3GXマジック不一致: {fn}"
+        if fn == "解析特化.3gx":
+            assert b"benri analyzer plugin" in hdr, "解析特化.3gx 識別子欠落"
+            assert p.stat().st_size < 1500 * 1024, f"解析特化.3gx が重すぎます: {p.stat().st_size}"
         t_count, t_off = struct.unpack_from("<II", hdr, 0x80)
         got = []
         if t_count > 0:
@@ -176,7 +184,7 @@ def verify_3gx_header_detection():
                 low = struct.unpack_from("<I", hdr, t_off + i * 4)[0]
                 got.append(0x0004000000000000 | low)
         assert got == expected, f"3GXターゲット特定不一致 ({fn}): got={got} expected={expected}"
-    print("[OK] 3GX バイナリヘッダ Title ID 自動特定検証合格 (真打・月兎組・汎用全部)")
+    print("[OK] 3GX バイナリヘッダ Title ID 自動特定検証合格 (真打・月兎組・汎用全部・解析特化)")
 
 
 def verify_cci(cci_path: Path):

@@ -32,7 +32,7 @@ FONT_CANDIDATES = [
     Path(r"C:\Windows\Fonts\meiryo.ttc"),
     Path(r"C:\Windows\Fonts\msgothic.ttc"),
 ]
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.6.2"
 
 
 # ============================================================

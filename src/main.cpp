@@ -85,16 +85,29 @@ namespace
         return b;
     }
 
+    const char *DefaultModeLabel(const SystemStatus &st)
+    {
+        if (!st.default3gxExists)
+            return st.default3gxDisabledCopy ? "個別管理" : "未導入";
+        if (st.default3gxFlavor == PluginFlavor::Analyzer)
+            return "解析特化";
+        if (st.default3gxFlavor == PluginFlavor::Universal)
+            return "汎用AR";
+        return "共通3GX";
+    }
+
     const char *StateLabel(const TitleEntry &e)
     {
         switch (e.state)
         {
         case PluginState::DedicatedBenri:
-            return e.knownSupported ? "専用版" : "個別汎用";
+            if (e.dedicatedFlavor == PluginFlavor::Analyzer)
+                return "解析特化";
+            return e.knownSupported ? "専用版" : "汎用AR";
         case PluginState::OtherPlugin:
             return "他作/自前";
         case PluginState::UsingDefault:
-            return "統合版";
+            return "共通3GX";
         case PluginState::Disabled:
             return "無効";
         }
@@ -106,7 +119,9 @@ namespace
         switch (e.state)
         {
         case PluginState::DedicatedBenri:
-            return ui::Pal::Green();
+            if (e.dedicatedFlavor == PluginFlavor::Analyzer)
+                return ui::Pal::Accent();
+            return e.knownSupported ? ui::Pal::Green() : ui::Pal::Gold();
         case PluginState::OtherPlugin:
             return ui::Pal::Orange();
         case PluginState::UsingDefault:
@@ -530,6 +545,249 @@ namespace
         }
     }
 
+    bool RelaunchSelfNow(std::string &errOut)
+    {
+        u8 param[0x300] = {0};
+        u8 hmac[0x20] = {0};
+        Result rc = APT_PrepareToDoApplicationJump(0, kSelfTitleId, MEDIATYPE_SD);
+        if (R_FAILED(rc))
+        {
+            char b[96];
+            std::snprintf(b, sizeof(b), "再起動準備に失敗しました (%08lX)\nHOME から開き直してください。", (unsigned long)rc);
+            errOut = b;
+            return false;
+        }
+        gfxFlushBuffers();
+        rc = APT_DoApplicationJump(param, sizeof(param), hmac);
+        if (R_FAILED(rc))
+        {
+            char b[96];
+            std::snprintf(b, sizeof(b), "再起動に失敗しました (%08lX)\nHOME から開き直してください。", (unsigned long)rc);
+            errOut = b;
+            return false;
+        }
+        return true;
+    }
+
+    bool RunInstallCiaFlow(const std::string &ciaPath, const std::string &label, bool isSelf, bool askDeleteSource)
+    {
+        std::string err;
+        auto instCb = [&](u64 d, u64 tot) -> bool {
+            return ui::RenderProgress(isSelf ? "本体 CIA を更新中" : "CIA をインストール中",
+                                      label + " (AM 書き込み)", ciaPath, d, tot, false);
+        };
+        bool ok = InstallSelfCia(ciaPath, instCb, err);
+        if (!ok)
+        {
+            dialogue::TriggerEvent(dialogue::EventKind::Error);
+            ui::ShowMessage("CIA の更新に失敗しました", err, ui::Pal::Red());
+            return false;
+        }
+        dialogue::TriggerEvent(dialogue::EventKind::UpdateSuccess);
+        if (askDeleteSource)
+        {
+            if (ui::AskConfirm("元の CIA を削除しますか？",
+                               "インストールが完了しました。\nSD の空き容量を増やすため元の .cia を削除しますか？\n\n" + ciaPath,
+                               "削除する", "残す"))
+            {
+                std::remove(ciaPath.c_str());
+            }
+        }
+        if (isSelf)
+        {
+            if (ui::AskConfirm("本体を更新しました！",
+                               "最新版のべんり3GX マネージャーをインストールしました。\n※古い RomFS との不整合を防ぐため、いま再起動をおすすめします。",
+                               "今すぐ再起動", "あとで(HOMEへ)"))
+            {
+                std::string rerr;
+                if (!RelaunchSelfNow(rerr))
+                    ui::ShowMessage("手動で再起動してください", rerr, ui::Pal::Orange());
+            }
+        }
+        else
+        {
+            ui::ShowMessage("CIA を更新・導入しました", label + "\nのインストールが完了しました。", ui::Pal::Green());
+        }
+        return true;
+    }
+
+    void RunOfficialSelfCiaUpdate(AppState &app)
+    {
+        ui::RenderProgress("GitHub 最新版を確認中", "manifest.txt を取得しています", kOfficialGithubReleaseUrl, 0, 0, false);
+        Manifest online{};
+        std::string err;
+        if (!LoadOnlineManifest(kOfficialGithubReleaseUrl, online, err))
+        {
+            dialogue::TriggerEvent(dialogue::EventKind::Error);
+            ui::ShowMessage("GitHub の確認に失敗しました",
+                            err + "\n\nWi-Fi 接続を確認するか、SD にダウンロードした .cia から更新してください。",
+                            ui::Pal::Red());
+            return;
+        }
+        const ManifestFile *selfCia = online.FindSelfCia();
+        if (!selfCia)
+        {
+            ui::ShowMessage("CIA 情報が見つかりません", "GitHub の manifest.txt に本体 CIA の項目がありませんでした。", ui::Pal::Orange());
+            return;
+        }
+        const bool isSame = (!online.appVersion.empty() && online.appVersion == BENRI_MGR_VERSION);
+        std::string msg = isSame
+                              ? ("すでに最新版 (v" BENRI_MGR_VERSION ") です！\nサイズ: " + FormatSize(selfCia->size) +
+                                 "\n\n念のため再ダウンロード＆上書きインストールしますか？")
+                              : ("新しいバージョンが見つかりました！\n現在: v" BENRI_MGR_VERSION " -> 最新: v" +
+                                 (online.appVersion.empty() ? online.version : online.appVersion) +
+                                 " (" + FormatSize(selfCia->size) + ")\n\n"
+                                 "SHA-256 検証付きでダウンロードし、このまま上書き更新しますか？");
+        if (!ui::AskConfirm(isSame ? "最新版です" : "本体 CIA のアップデート", msg,
+                            isSame ? "再導入する" : "今すぐ更新", "やめる"))
+        {
+            dialogue::TriggerEvent(dialogue::EventKind::Cancel);
+            return;
+        }
+
+        const std::string tmpCia = "/luma/plugins/benri_mgr/self_update.cia.tmp";
+        auto dlCb = [&](u64 d, u64 tot) -> bool {
+            return ui::RenderProgress("本体 CIA をダウンロード中", "GitHub 公式 / SHA-256 検証", selfCia->relPath, d, tot ? tot : selfCia->size, true);
+        };
+        if (!FetchManifestFile(online, *selfCia, tmpCia, dlCb, err))
+        {
+            std::remove(tmpCia.c_str());
+            dialogue::TriggerEvent(dialogue::EventKind::Error);
+            ui::ShowMessage("本体 CIA の取得に失敗しました", err, ui::Pal::Red());
+            return;
+        }
+        bool updated = RunInstallCiaFlow(tmpCia, "べんり3GXマネージャー v" + online.appVersion, true, false);
+        std::remove(tmpCia.c_str());
+        if (!updated)
+            RefreshAll(app);
+    }
+
+    void RunLocalCiaUpdater(AppState &app)
+    {
+        ui::RenderProgressCount("SD の CIA を検索中", "ダウンロード済み .cia を探しています...", "/cias・/downloads・/benri_mgr 等", 1, 2, "段階", false);
+        std::vector<CiaFileInfo> cias = ScanLocalCiaFiles();
+        if (cias.empty())
+        {
+            ui::ShowMessage("SD に CIA が見つかりません",
+                            "次のいずれかのフォルダへ .cia を置いてください:\n"
+                            "・/cias/\n"
+                            "・/downloads/\n"
+                            "・/luma/plugins/benri_mgr/\n"
+                            "・/（SD ルート）",
+                            ui::Pal::Orange());
+            return;
+        }
+
+        int cur = 0;
+        int scroll = 0;
+        constexpr int kVis = 5;
+        while (aptMainLoop())
+        {
+            hidScanInput();
+            u32 down = hidKeysDown();
+            u32 rep = hidKeysDownRepeat();
+            touchPosition tp{};
+            hidTouchRead(&tp);
+
+            if (down & KEY_B)
+                return;
+            if (down & KEY_Y)
+            {
+                cias = ScanLocalCiaFiles();
+                if (cias.empty())
+                    return;
+                cur = std::min(cur, (int)cias.size() - 1);
+                scroll = std::min(scroll, cur);
+            }
+            if (rep & KEY_UP)
+                cur = (cur - 1 + (int)cias.size()) % (int)cias.size();
+            if (rep & KEY_DOWN)
+                cur = (cur + 1) % (int)cias.size();
+            if (cur < scroll)
+                scroll = cur;
+            if (cur >= scroll + kVis)
+                scroll = cur - kVis + 1;
+
+            bool pick = (down & KEY_A) != 0;
+            if (down & KEY_TOUCH)
+            {
+                for (int i = 0; i < kVis && scroll + i < (int)cias.size(); ++i)
+                {
+                    ui::Rect r{10, 34 + i * 36, 294, 32};
+                    if (r.Hit(tp))
+                    {
+                        if (cur == scroll + i)
+                            pick = true;
+                        else
+                            cur = scroll + i;
+                        break;
+                    }
+                }
+            }
+            if (pick)
+            {
+                const CiaFileInfo &ci = cias[cur];
+                const TitleEntry *existing = FindByTid(app, ci.titleId);
+                std::string kind = ci.isSelf ? "マネージャー本体の上書き更新"
+                                             : ((existing && existing->installed) ? "導入済みソフトの上書き更新" : "新規 CIA インストール");
+                char msg[380];
+                std::snprintf(msg, sizeof(msg),
+                              "ファイル: %s\n場所: %s\nTitle ID: %s (v%u)\n大きさ: %s\n種別: %s\n\nインストール（更新）しますか？",
+                              ci.fileName.c_str(), ci.path.c_str(), ci.tidStr.c_str(),
+                              (unsigned)ci.titleVer, FormatSize(ci.size).c_str(), kind.c_str());
+                if (ui::AskConfirm("ダウンロード済み CIA を更新導入", msg, "更新・導入", "やめる"))
+                {
+                    bool ok = RunInstallCiaFlow(ci.path, ci.fileName, ci.isSelf, true);
+                    if (ok && ci.isSelf)
+                        return;
+                    RefreshAll(app);
+                    cias = ScanLocalCiaFiles();
+                    if (cias.empty())
+                        return;
+                    cur = std::min(cur, (int)cias.size() - 1);
+                    scroll = std::min(scroll, cur);
+                }
+                continue;
+            }
+
+            ui::BeginFrame();
+            ui::Screen t = ui::Top();
+            guide::DrawTopBackground(t);
+            ui::DrawHeader(t, "SD の CIA から更新・導入", std::to_string(cias.size()) + "件");
+            const int cw = guide::ContentCardW();
+            ui::FillCard(t, 10, 32, cw, 114, ui::Pal::BgPanel(), ui::Pal::Border());
+            const CiaFileInfo &sel = cias[cur];
+            const TitleEntry *ex = FindByTid(app, sel.titleId);
+            ui::DrawTextClipped(t, 18, 40, cw - 16, sel.fileName, ui::Pal::Text());
+            ui::DrawTextClipped(t, 18, 60, cw - 16, "ID: " + sel.tidStr + "  v" + std::to_string(sel.titleVer), ui::Pal::TextSub());
+            ui::DrawTextClipped(t, 18, 80, cw - 16, "大きさ: " + FormatSize(sel.size), ui::Pal::Text());
+            ui::DrawTextClipped(t, 18, 100, cw - 16, "場所: " + sel.path, ui::Pal::TextSub());
+            const char *badge = sel.isSelf ? "★ マネージャー本体 (上書き更新可)"
+                                           : ((ex && ex->installed) ? "導入済み (上書き更新)" : "未導入 (新規インストール)");
+            ui::DrawTextClipped(t, 18, 121, cw - 16, badge, sel.isSelf ? ui::Pal::Green() : ui::Pal::Accent());
+            guide::DrawSpeechBubble(t, 10, 152, cw, 80,
+                                    sel.isSelf ? "本体の更新用 CIA ね。ヘッダも確認済みだから、そのまま上書き更新できるわ。"
+                                               : "ダウンロード済みの CIA を選んだわ。ID と容量を確認してから入れてね。",
+                                    sel.isSelf ? guide::Expr::Happy : guide::Expr::Normal, dialogue::GetCharName());
+            guide::DrawLily(t, sel.isSelf ? guide::Expr::Happy : guide::Expr::Normal);
+
+            ui::Screen b = ui::Bottom();
+            ui::Clear(b, ui::Pal::BgDark());
+            ui::DrawHeader(b, "更新する .cia を選択", "Y:再検索", false);
+            for (int i = 0; i < kVis && scroll + i < (int)cias.size(); ++i)
+            {
+                const CiaFileInfo &ci = cias[scroll + i];
+                const TitleEntry *te = FindByTid(app, ci.titleId);
+                std::string tag = ci.isSelf ? "[本体] " : ((te && te->installed) ? "[更新] " : "[新規] ");
+                ui::Rect r{10, 34 + i * 36, 294, 32};
+                ui::DrawButton(b, r, tag + ci.fileName, FormatSize(ci.size), cur == scroll + i,
+                               ci.isSelf ? ui::Pal::Green() : ui::Pal::Accent());
+            }
+            ui::DrawFooter(b, "A: 更新導入  Y: 再検索  B: 戻る");
+            ui::EndFrame();
+        }
+    }
+
     void RunPackApplyFlow(AppState &app, const Manifest &pack, const std::string &sourceName)
     {
         std::string body = "取得元: " + sourceName + "\n"
@@ -573,15 +831,10 @@ namespace
                     }
                     else
                     {
-                        auto instCb = [&](u64 d, u64 tot) -> bool {
-                            return ui::RenderProgress("本体 CIA をインストール中", "AM サービスへ書き込み中", tmpCia, d, tot, false);
-                        };
-                        bool instOk = InstallSelfCia(tmpCia, instCb, err);
+                        bool instOk = RunInstallCiaFlow(tmpCia, "べんり3GXマネージャー v" + pack.appVersion, true, false);
                         std::remove(tmpCia.c_str());
                         if (instOk)
-                            ui::ShowMessage("本体を更新しました", "最新版をインストールしました。アプリを再起動してください。", ui::Pal::Green());
-                        else
-                            ui::ShowMessage("本体の更新に失敗しました", err, ui::Pal::Red());
+                            return; // 本体上書き後は古い RomFS を触らない
                     }
                 }
             }
@@ -650,8 +903,8 @@ namespace
                 std::snprintf(msg, sizeof(msg),
                               "本体: %s / 検出: 専用 %d本・未登録 %d本\n"
                               "パック: %s (%s)\n\n"
-                              "・専用ソフト → フォルダ生成＋専用軽量版\n"
-                              "・未登録ソフト → 統合版 (内蔵AR 635本)\n"
+                              "・妖怪ウォッチ/とび森 → フォルダ生成＋専用軽量版\n"
+                              "・それ以外のソフト → 解析特化3GX (軽量0.8MB・汎用ARへ切替可)\n"
                               "・日本語フォント・辞書・Luma設定を一括適用",
                               app.sys.isNew3ds ? "New 3DS" : "Old 3DS",
                               app.sys.detectedKnownCount,
@@ -661,7 +914,7 @@ namespace
                 if (ui::AskConfirm("おまかせ一括導入を実行しますか？", msg, "導入する", "やめる"))
                 {
                     std::string sum, err;
-                    if (AutoOptimizeAll(app.sys, app.titles, *pack, hasDed, true, sum, err))
+                    if (AutoOptimizeAll(app.sys, app.titles, *pack, hasDed, Default3gxMode::Analyzer, sum, err))
                     {
                         dialogue::TriggerEvent(dialogue::EventKind::Success);
                         ui::ShowMessage("導入・最適化が完了しました", sum, ui::Pal::Green());
@@ -712,7 +965,7 @@ namespace
                       ui::Theme().name);
         ui::DrawTextClipped(t, 18, 39, cw - 16, line1, ui::Pal::Text());
 
-        const char *modeStr = app.sys.default3gxExists ? "統合版 ON" : (app.sys.default3gxDisabledCopy ? "個別管理" : "未導入");
+        const char *modeStr = DefaultModeLabel(app.sys);
         ui::Color modeCol = app.sys.default3gxExists ? ui::Pal::Accent() : (app.sys.default3gxDisabledCopy ? ui::Pal::Green() : ui::Pal::Red());
         char lineState[128];
         std::snprintf(lineState, sizeof(lineState), "方式: %s   Luma: %s   フォント: %s",
@@ -1033,15 +1286,28 @@ namespace
         if (down & KEY_X)
         {
             const Manifest *pack = app.sdPackLoaded ? &app.sdPack : (app.romfsLoaded ? &app.romfsPack : nullptr);
-            bool nextOn = !app.sys.default3gxExists;
-            std::string q = nextOn
-                                ? "統合版 default.3gx を有効にしますか？\n未登録ソフトでも汎用3GX（内蔵AR・サーチ）が動作します。"
-                                : "個別管理モードに切り替えますか？（default.3gx は安全に退避します）\n専用・個別配置したソフトのみで 3GX が動作します。";
-            if (pack && ui::AskConfirm("全体モードの切り替え", q))
+            Default3gxMode nextMode = Default3gxMode::Analyzer;
+            std::string q;
+            if (!app.sys.default3gxExists)
+            {
+                nextMode = Default3gxMode::Analyzer;
+                q = "共通 default.3gx を『解析特化 3GX（軽量 約0.8MB）』にしますか？\n妖怪ウォッチ以外のソフトで探索・ポインタ追跡・HUD監視が軽快に動きます。";
+            }
+            else if (app.sys.default3gxFlavor == PluginFlavor::Analyzer)
+            {
+                nextMode = Default3gxMode::Universal;
+                q = "共通 default.3gx を『汎用AR統合版（3.5MB・635本内蔵チート）』に切り替えますか？\n他ゲームで既成 Action Replay チートを使いたいときに便利です。";
+            }
+            else
+            {
+                nextMode = Default3gxMode::Off;
+                q = "個別管理モード（default.3gx 無効）に切り替えますか？\n専用・個別配置したソフトのみで 3GX が動作します。";
+            }
+            if (pack && ui::AskConfirm("共通 default.3gx 方式の切替", q))
             {
                 std::string sum, err;
-                if (ToggleGlobalDefault3gx(nextOn, *pack, sum, err))
-                    ui::ShowMessage("モードを切り替えました", sum, ui::Pal::Green());
+                if (SetGlobalDefault3gxMode(nextMode, *pack, sum, err))
+                    ui::ShowMessage("方式を切り替えました", sum, ui::Pal::Green());
                 else
                     ui::ShowMessage("切り替えに失敗しました", err, ui::Pal::Red());
                 RefreshAll(app);
@@ -1076,7 +1342,7 @@ namespace
         ui::BeginFrame();
         ui::Screen t = ui::Top();
         guide::DrawTopBackground(t);
-        ui::DrawHeader(t, "タイトルごとの最適化", app.sys.default3gxExists ? "統合版" : "個別管理");
+        ui::DrawHeader(t, "タイトルごとの最適化", DefaultModeLabel(app.sys));
 
         const int cw = guide::ContentCardW();
         dialogue::Speech titleSp{};
@@ -1265,15 +1531,21 @@ namespace
         {
             std::string sum, err;
             bool ok = false;
+            const bool useDedicated = (t.knownSupported && t.hasDedicatedInPack);
             if (act == 0)
             {
-                if (t.knownSupported && t.hasDedicatedInPack)
+                if (useDedicated)
                     ok = ApplyTitleOptimization(t, TitleOptMode::Dedicated, *pack, sum, err);
+                else
+                    ok = ApplyTitleOptimization(t, TitleOptMode::InstallAnalyzerDedicated, *pack, sum, err);
+            }
+            else if (act == 1)
+            {
+                if (useDedicated)
+                    ok = ApplyTitleOptimization(t, TitleOptMode::InstallAnalyzerDedicated, *pack, sum, err);
                 else
                     ok = ApplyTitleOptimization(t, TitleOptMode::InstallUniversalDedicated, *pack, sum, err);
             }
-            else if (act == 1)
-                ok = ApplyTitleOptimization(t, TitleOptMode::UseDefault, *pack, sum, err);
             else if (act == 2)
                 ok = ApplyTitleOptimization(t, TitleOptMode::Disable, *pack, sum, err);
             dialogue::TriggerEvent(ok ? dialogue::EventKind::Success : dialogue::EventKind::Error);
@@ -1340,7 +1612,9 @@ namespace
             ui::DrawTextClipped(top, 18, 122, cw - 16, "START でこのままゲームを起動できます", ui::Pal::Accent());
 
         const bool useDedicated = (t.knownSupported && t.hasDedicatedInPack);
-        const char *btn0Title = useDedicated ? "フォルダ生成＋専用軽量版を適用" : "フォルダ生成＋汎用3GXを個別適用";
+        const char *btn0Title = useDedicated ? "フォルダ生成＋専用軽量版を適用" : "解析特化3GXを個別適用（軽量・おすすめ）";
+        const char *btn1Title = useDedicated ? "解析特化3GXを個別適用（軽量・解析用）" : "汎用AR版を個別適用（635本内蔵チート）";
+        const char *btn2Title = useDedicated ? "このタイトルの個別3GXを外す" : "個別3GXを外す（共通 default.3gx へ）";
         bool pm = (t.expectedPatchVer > 0 && t.installed && (!t.hasPatch || t.patchVer != t.expectedPatchVer));
         dialogue::Speech detSp = dialogue::GetForKey(dialogue::KeyForTitle(t, pm), BuildEnv(app), t.name);
         guide::DrawSpeechBubble(top, 10, 152, cw, 80, detSp.text, detSp.expr, dialogue::GetCharName(), "R:話す");
@@ -1350,8 +1624,8 @@ namespace
         ui::Clear(b, ui::Pal::BgDark());
         ui::DrawHeader(b, "操作を選択", t.installed ? "START:起動" : "", false);
         ui::DrawButton(b, kBtns[0], btn0Title, "", app.detailCursor == 0, ui::Pal::Accent());
-        ui::DrawButton(b, kBtns[1], "統合版 (default.3gx) を使う", "", app.detailCursor == 1, ui::Pal::Accent());
-        ui::DrawButton(b, kBtns[2], "このタイトルの個別3GXを外す", "", app.detailCursor == 2, ui::Pal::Accent());
+        ui::DrawButton(b, kBtns[1], btn1Title, "", app.detailCursor == 1, ui::Pal::Accent());
+        ui::DrawButton(b, kBtns[2], btn2Title, "", app.detailCursor == 2, ui::Pal::Accent());
         std::string customLbl = t.stashedOtherName.empty() ? "カスタム .3gx 導入 / 他作復元" : ("カスタム導入 / 復元: " + t.stashedOtherName);
         ui::DrawButton(b, kBtns[3], customLbl, "", app.detailCursor == 3, ui::Pal::Accent());
         ui::DrawButton(b, kBtns[4], "起動時UI: " + StartUiLabel(t.startUiMode, t.startUiAsk), "", app.detailCursor == 4, ui::Pal::Accent());
@@ -1363,12 +1637,13 @@ namespace
 
     void HandleUpdate(AppState &app, u32 down, u32 rep, const touchPosition &tp)
     {
-        static const ui::Rect kBtns[5] = {
-            {12, 31, 296, 34},
-            {12, 68, 296, 34},
-            {12, 105, 296, 34},
-            {12, 142, 296, 34},
-            {12, 179, 296, 34},
+        static const ui::Rect kBtns[6] = {
+            {12, 30, 296, 28},
+            {12, 61, 296, 28},
+            {12, 92, 296, 28},
+            {12, 123, 296, 28},
+            {12, 154, 296, 28},
+            {12, 185, 296, 27},
         };
         if (down & KEY_B)
         {
@@ -1381,16 +1656,16 @@ namespace
             return;
         }
         if (rep & KEY_UP)
-            app.updateCursor = (app.updateCursor + 4) % 5;
+            app.updateCursor = (app.updateCursor + 5) % 6;
         if (rep & KEY_DOWN)
-            app.updateCursor = (app.updateCursor + 1) % 5;
+            app.updateCursor = (app.updateCursor + 1) % 6;
 
         int act = -1;
         if (down & KEY_A)
             act = app.updateCursor;
         if (down & KEY_TOUCH)
         {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 6; ++i)
             {
                 if (kBtns[i].Hit(tp))
                 {
@@ -1403,28 +1678,40 @@ namespace
 
         if (act == 0)
         {
-            if (app.repoUrl.empty())
-            {
-                ui::ShowMessage("更新元 URL が未設定です",
-                                "下の「更新元 URL を設定・変更」から登録してください。\n"
-                                "1) GitHub (非公開はトークンで対応)\n"
-                                "2) Google Drive (manifest.txt 共有URL)\n"
-                                "3) 自宅Wi-Fi (PC で serve_local.py)",
-                                ui::Pal::Orange());
-            }
-            else
-            {
-                ui::RenderProgress("オンライン更新を確認中", "接続先: " + std::string(RepoSourceBadge(app.repoUrl)), app.repoUrl, 0, 0, false);
-                Manifest online{};
-                std::string err;
-                if (!LoadOnlineManifest(app.repoUrl, online, err))
-                    ui::ShowMessage("更新確認に失敗しました", err + "\n\nWi-Fi・URL・共有設定を確認してください。", ui::Pal::Red());
-                else
-                    RunPackApplyFlow(app, online, std::string(RepoSourceBadge(app.repoUrl)) + " (" + app.repoUrl + ")");
-            }
+            RunOfficialSelfCiaUpdate(app);
             return;
         }
         else if (act == 1)
+        {
+            RunLocalCiaUpdater(app);
+            return;
+        }
+        else if (act == 2)
+        {
+            std::string targetUrl = app.repoUrl;
+            if (targetUrl.empty())
+            {
+                if (ui::AskConfirm("GitHub 公式から確認しますか？",
+                                   "更新元 URL が未設定です。\nGitHub 公式リリースから更新を確認しますか？\n（自宅 Wi-Fi や Drive を使う場合は下の『URL設定』で変更できます）",
+                                   "GitHub 公式で確認", "やめる"))
+                {
+                    targetUrl = kOfficialGithubReleaseUrl;
+                }
+                else
+                {
+                    return;
+                }
+            }
+            ui::RenderProgress("オンライン更新を確認中", "接続先: " + std::string(RepoSourceBadge(targetUrl)), targetUrl, 0, 0, false);
+            Manifest online{};
+            std::string err;
+            if (!LoadOnlineManifest(targetUrl, online, err))
+                ui::ShowMessage("更新確認に失敗しました", err + "\n\nWi-Fi・URL・共有設定を確認してください。", ui::Pal::Red());
+            else
+                RunPackApplyFlow(app, online, std::string(RepoSourceBadge(targetUrl)) + " (" + targetUrl + ")");
+            return;
+        }
+        else if (act == 3)
         {
             app.sdPackLoaded = LoadSdPackManifest(app.sdPack);
             if (!app.sdPackLoaded)
@@ -1435,7 +1722,7 @@ namespace
                 RunPackApplyFlow(app, app.sdPack, "SD パック (/luma/plugins/benri_mgr/update)");
             return;
         }
-        else if (act == 2)
+        else if (act == 4)
         {
             if (!app.romfsLoaded)
                 ui::ShowMessage("内蔵パック読込失敗", "RomFS の manifest.txt が見つかりません。", ui::Pal::Red());
@@ -1443,41 +1730,46 @@ namespace
                 RunPackApplyFlow(app, app.romfsPack, "CIA 内蔵パック（オフライン）");
             return;
         }
-        else if (act == 3)
+        else if (act == 5)
         {
-            std::string url = app.repoUrl.empty() ? "https://" : app.repoUrl;
-            if (ui::InputText("GitHub / Google Drive共有URL / 自宅Wi-Fi URL", url, 220))
+            if (ui::AskConfirm("設定項目を選択",
+                               "更新元 URL（repo.txt）と GitHub 非公開トークンのどちらを変更しますか？\n現在 URL: " +
+                                   (app.repoUrl.empty() ? std::string("未設定（既定: GitHub公式）") : app.repoUrl),
+                               "URL を変更", "トークン設定"))
             {
-                if (SaveRepoUrl(url))
+                std::string url = app.repoUrl.empty() ? std::string(kOfficialGithubReleaseUrl) : app.repoUrl;
+                if (ui::InputText("GitHub / Google Drive / 自宅Wi-Fi URL", url, 220))
                 {
-                    app.repoUrl = LoadRepoUrl();
-                    ui::ShowMessage("URL を保存しました",
-                                    "種別: " + std::string(RepoSourceBadge(app.repoUrl)) + "\n保存先: /luma/plugins/benri_mgr/repo.txt\n\n" + app.repoUrl,
-                                    ui::Pal::Green());
-                }
-                else
-                {
-                    ui::ShowMessage("保存に失敗しました", "SD カードの空き容量を確認してください。", ui::Pal::Red());
+                    if (SaveRepoUrl(url))
+                    {
+                        app.repoUrl = LoadRepoUrl();
+                        ui::ShowMessage("URL を保存しました",
+                                        "種別: " + std::string(RepoSourceBadge(app.repoUrl)) + "\n保存先: /luma/plugins/benri_mgr/repo.txt\n\n" + app.repoUrl,
+                                        ui::Pal::Green());
+                    }
+                    else
+                    {
+                        ui::ShowMessage("保存に失敗しました", "SD カードの空き容量を確認してください。", ui::Pal::Red());
+                    }
                 }
             }
-            return;
-        }
-        else if (act == 4)
-        {
-            std::string tok = "";
-            if (ui::InputText("GitHub 非公開用トークン（空で解除）", tok, 160))
+            else
             {
-                if (SaveAuthToken(tok))
+                std::string tok = "";
+                if (ui::InputText("GitHub 非公開用トークン（空で解除）", tok, 160))
                 {
-                    app.hasToken = HasAuthToken();
-                    ui::ShowMessage(app.hasToken ? "非公開トークンを保存しました" : "トークンを解除しました",
-                                    app.hasToken ? "非公開 GitHub リポジトリへの HTTPS 接続時のみ送信されます。"
-                                                 : "token.txt を削除しました。",
-                                    ui::Pal::Green());
-                }
-                else
-                {
-                    ui::ShowMessage("保存に失敗しました", "SD カードの空き容量を確認してください。", ui::Pal::Red());
+                    if (SaveAuthToken(tok))
+                    {
+                        app.hasToken = HasAuthToken();
+                        ui::ShowMessage(app.hasToken ? "非公開トークンを保存しました" : "トークンを解除しました",
+                                        app.hasToken ? "非公開 GitHub リポジトリへの HTTPS 接続時のみ送信されます。"
+                                                     : "token.txt を削除しました。",
+                                        ui::Pal::Green());
+                    }
+                    else
+                    {
+                        ui::ShowMessage("保存に失敗しました", "SD カードの空き容量を確認してください。", ui::Pal::Red());
+                    }
                 }
             }
             return;
@@ -1486,29 +1778,30 @@ namespace
         ui::BeginFrame();
         ui::Screen t = ui::Top();
         guide::DrawTopBackground(t);
-        ui::DrawHeader(t, "更新（GitHub / Drive / Wi-Fi）", "");
+        ui::DrawHeader(t, "更新（本体 CIA / 3GX パック）", "v" BENRI_MGR_VERSION);
 
         const int cw = guide::ContentCardW();
         ui::FillCard(t, 10, 32, cw, 114, ui::Pal::BgPanel(), ui::Pal::Border());
-        ui::DrawTextClipped(t, 18, 40, cw - 16, "導入版: " + (app.sys.installedPackVer.empty() ? std::string("未導入") : app.sys.installedPackVer), ui::Pal::Text());
+        ui::DrawTextClipped(t, 18, 40, cw - 16, "本体: v" BENRI_MGR_VERSION "  /  導入版: " + (app.sys.installedPackVer.empty() ? std::string("未導入") : app.sys.installedPackVer), ui::Pal::Text());
         ui::DrawTextClipped(t, 18, 59, cw - 16, "内蔵パック: " + (app.romfsLoaded ? app.romfsPack.version : std::string("なし")), ui::Pal::TextSub());
         ui::DrawTextClipped(t, 18, 78, cw - 16, "SDパック: " + (app.sdPackLoaded ? app.sdPack.version : std::string("なし")), app.sdPackLoaded ? ui::Pal::Green() : ui::Pal::Gray());
-        std::string repoMeta = std::string("接続先: ") + RepoSourceBadge(app.repoUrl) + (app.hasToken ? " / トークン設定済" : "");
+        std::string repoMeta = std::string("接続先: ") + (app.repoUrl.empty() ? "GitHub公式 (既定)" : RepoSourceBadge(app.repoUrl)) + (app.hasToken ? " / トークン済" : "");
         ui::DrawTextClipped(t, 18, 98, cw - 16, repoMeta, ui::Pal::Accent());
-        ui::DrawTextClipped(t, 18, 118, cw - 16, app.repoUrl.empty() ? "URL: 未設定" : app.repoUrl, ui::Pal::TextSub());
+        ui::DrawTextClipped(t, 18, 118, cw - 16, app.repoUrl.empty() ? "URL: GitHub releases/latest (自動)" : app.repoUrl, ui::Pal::TextSub());
 
-        dialogue::Speech upSp = dialogue::GetForKey("update_" + std::to_string(app.updateCursor), BuildEnv(app));
+        dialogue::Speech upSp = dialogue::GetForKey("update_" + std::to_string(std::min(app.updateCursor, 4)), BuildEnv(app));
         guide::DrawSpeechBubble(t, 10, 152, cw, 80, upSp.text, upSp.expr, dialogue::GetCharName(), "R:話す");
         guide::DrawLily(t, upSp.expr);
 
         ui::Screen b = ui::Bottom();
         ui::Clear(b, ui::Pal::BgDark());
-        ui::DrawHeader(b, "更新元を選択", "", false);
-        ui::DrawButton(b, kBtns[0], "オンライン更新（GitHub/Drive/Wi-Fi）", "", app.updateCursor == 0, ui::Pal::Accent());
-        ui::DrawButton(b, kBtns[1], "SD 更新パックから適用", "", app.updateCursor == 1, ui::Pal::Accent());
-        ui::DrawButton(b, kBtns[2], "CIA 内蔵パックから再導入・修復", "", app.updateCursor == 2, ui::Pal::Accent());
-        ui::DrawButton(b, kBtns[3], "更新元 URL を設定・変更", "", app.updateCursor == 3, ui::Pal::Accent());
-        ui::DrawButton(b, kBtns[4], std::string("GitHub 非公開トークン: ") + (app.hasToken ? "設定済(変更)" : "未設定(任意)"), "", app.updateCursor == 4, ui::Pal::Accent());
+        ui::DrawHeader(b, "更新方法を選択", "", false);
+        ui::DrawButton(b, kBtns[0], "本体 CIA を最新へ更新（GitHub 公式）", "", app.updateCursor == 0, ui::Pal::Green());
+        ui::DrawButton(b, kBtns[1], "SD のダウンロード済み CIA を更新導入", "", app.updateCursor == 1, ui::Pal::Accent());
+        ui::DrawButton(b, kBtns[2], "オンライン差分更新（GitHub/Drive/Wi-Fi）", "", app.updateCursor == 2, ui::Pal::Accent());
+        ui::DrawButton(b, kBtns[3], "SD 更新パックから適用", "", app.updateCursor == 3, ui::Pal::Accent());
+        ui::DrawButton(b, kBtns[4], "CIA 内蔵パックから再導入・修復", "", app.updateCursor == 4, ui::Pal::Accent());
+        ui::DrawButton(b, kBtns[5], std::string("URL / トークン設定") + (app.hasToken ? " (トークン済)" : ""), "", app.updateCursor == 5, ui::Pal::Accent());
         ui::DrawFooter(b, "上下/タッチ: 選択  A: 実行  B: 戻る");
         ui::EndFrame();
     }
